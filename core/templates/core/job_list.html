@@ -45,15 +45,12 @@
     <table>
         <thead>
             <tr>
-                <th>Job</th>
-                <th>Visa Type</th>
+                <th>Job & Company</th>
                 <th>Location</th>
-                <th>Source</th>
-                <th>Type</th>
+                <th>Details</th>
                 <th>Salary</th>
                 <th>Posted</th>
-                <th>Status</th>
-                <th>Apply</th>
+                <th style="text-align: right;">Action</th>
             </tr>
         </thead>
         <tbody>
@@ -70,29 +67,26 @@
                             <div class="job-logo-placeholder">{{ job.company|first }}</div>
                             {% endif %}
                             <div class="job-info">
-                                <span class="job-title">{{ job.title|truncatechars:50 }}</span>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <span class="job-title">{{ job.title|truncatechars:40 }}</span>
+                                    <span class="badge badge-source" style="font-size: 9px; padding: 2px 6px;">{{ job.source|truncatechars:15 }}</span>
+                                </div>
                                 <span class="job-company">{{ job.company }}</span>
                             </div>
                         </div>
                     </a>
                 </td>
-                <td><span class="badge badge-visa">{{ job.visa_type|default:"—" }}</span></td>
-                <td class="truncate">{{ job.location }}</td>
-                <td><span class="badge badge-source">{{ job.source }}</span></td>
-                <td style="font-size: 12px;">{{ job.employment_type|default:"—" }}</td>
-                <td style="font-size: 12px; white-space: nowrap;">{{ job.salary_range|default:"—" }}</td>
-                <td style="font-size: 12px; white-space: nowrap;">{{ job.posted_date|date:"M d" }}</td>
+                <td class="truncate" style="font-size: 12px; color: var(--text-secondary);">{{ job.location|truncatechars:30 }}</td>
                 <td>
-                    {% if job.is_published %}
-                    <span class="badge badge-published">Published</span>
-                    {% elif job.is_reviewing %}
-                    <span class="badge badge-reviewing">Reviewing</span>
-                    {% elif job.is_archived %}
-                    <span class="badge badge-archived">Archived</span>
-                    {% endif %}
+                    <div style="display: flex; flex-direction: column; gap: 4px;">
+                        <span class="badge badge-visa" style="width: fit-content;">{{ job.visa_type|default:"Visa N/A" }}</span>
+                        <span style="font-size: 11px; color: var(--text-muted);">{{ job.employment_type|default:"Full-time" }}</span>
+                    </div>
                 </td>
-                <td>
-                    <a href="{{ job.external_apply_link }}" target="_blank" class="apply-link">Apply →</a>
+                <td style="font-size: 12px; font-weight: 500; color: var(--green);">{{ job.salary_range|default:"Competitive" }}</td>
+                <td style="font-size: 12px; color: var(--text-muted);">{{ job.posted_date|date:"M d" }}</td>
+                <td style="text-align: right;">
+                    <a href="{{ job.external_apply_link }}" target="_blank" class="apply-link">Apply Now</a>
                 </td>
             </tr>
             {% endfor %}

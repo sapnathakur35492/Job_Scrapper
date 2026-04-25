@@ -42,8 +42,11 @@
     style="display: flex; flex-wrap: wrap; gap: 15px; align-items: center; justify-content: flex-end;">
 
     <div class="filter-group" style="display: flex; gap: 10px; align-items: center;">
-        <button class="btn btn-primary" id="btn-trigger-sync" onclick="triggerSync()">
-            🚀 Trigger Sync Now
+        <button class="btn btn-primary" id="btn-trigger-sync" onclick="triggerSync()" {% if sync_running %}style="display: none;"{% endif %}>
+            🚀 Start Auto-Sync
+        </button>
+        <button class="btn btn-danger" id="btn-stop-sync" onclick="stopSync()" {% if not sync_running %}style="display: none;"{% endif %}>
+            🛑 Stop Sync
         </button>
         <button class="btn btn-danger" onclick="clearAllJobs()">
             🗑️ Clear All Jobs
@@ -75,21 +78,27 @@
 
 <!-- ── RECENT JOBS ── -->
 <div class="table-container">
-    <div class="table-header">
+    <div class="table-header" style="display: flex; justify-content: space-between; align-items: center;">
         <span class="table-title">🕐 Recently Added Jobs</span>
-        <a href="{% url 'job_list' %}" class="btn btn-sm btn-secondary">View All →</a>
+        <div style="display: flex; gap: 10px; align-items: center;">
+            <select id="dashboard-source-filter" onchange="filterDashboardJobs()" style="padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface);">
+                <option value="all">All Sources</option>
+                <option value="Simplify">Simplify</option>
+                <option value="Jobright">Jobright</option>
+                <option value="MigrateMate">MigrateMate</option>
+            </select>
+            <a href="{% url 'job_list' %}" class="btn btn-sm btn-secondary">View All →</a>
+        </div>
     </div>
     {% if recent_jobs %}
     <table>
         <thead>
             <tr>
-                <th>Job</th>
-                <th>Visa</th>
+                <th>Job & Company</th>
                 <th>Location</th>
-                <th>Source</th>
+                <th>Details</th>
                 <th>Posted</th>
-                <th>Apply</th>
-                <th>Action</th>
+                <th style="text-align: right;">Action</th>
             </tr>
         </thead>
         <tbody>
@@ -106,21 +115,28 @@
                             <div class="job-logo-placeholder">{{ job.company|first }}</div>
                             {% endif %}
                             <div class="job-info">
-                                <span class="job-title">{{ job.title }}</span>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <span class="job-title">{{ job.title|truncatechars:40 }}</span>
+                                    <span class="badge badge-source" style="font-size: 9px; padding: 2px 6px;">{{ job.source|truncatechars:15 }}</span>
+                                </div>
                                 <span class="job-company">{{ job.company }}</span>
                             </div>
                         </div>
                     </a>
                 </td>
-                <td><span class="badge badge-visa">{{ job.visa_type|default:"—" }}</span></td>
-                <td class="truncate">{{ job.location }}</td>
-                <td><span class="badge badge-source">{{ job.source }}</span></td>
-                <td style="white-space: nowrap; font-size: 12px;">{{ job.posted_date|date:"M d, Y" }}</td>
-                <td><a href="{{ job.external_apply_link }}" target="_blank" class="apply-link">Apply →</a></td>
+                <td class="truncate" style="font-size: 12px; color: var(--text-secondary);">{{ job.location|truncatechars:30 }}</td>
                 <td>
-                    <button class="btn btn-sm btn-secondary" onclick="deleteJob({{ job.id }})" title="Delete Job">
-                        ❌
-                    </button>
+                    <div style="display: flex; flex-direction: column; gap: 4px;">
+                        <span class="badge badge-visa" style="width: fit-content;">{{ job.visa_type|default:"Visa N/A" }}</span>
+                        <span style="font-size: 11px; color: var(--text-muted);">{{ job.employment_type|default:"Full-time" }}</span>
+                    </div>
+                </td>
+                <td style="font-size: 12px; color: var(--text-muted); white-space: nowrap;">{{ job.posted_date|date:"M d" }}</td>
+                <td style="text-align: right;">
+                    <div style="display: flex; align-items: center; justify-content: flex-end; gap: 10px;">
+                        <a href="{{ job.external_apply_link }}" target="_blank" class="apply-link">Apply Now</a>
+                        <button class="btn-icon" onclick="deleteJob({{ job.id }})" title="Delete" style="background: none; border: none; cursor: pointer; color: var(--red); font-size: 14px; padding: 5px;">🗑️</button>
+                    </div>
                 </td>
             </tr>
             {% endfor %}
@@ -130,7 +146,7 @@
     <div class="empty-state">
         <div class="empty-icon">🔍</div>
         <h3>No Jobs Yet</h3>
-        <p>Start the sync engine to pull jobs from all 11 sources automatically.</p>
+        <p>Start the sync engine to pull jobs from all teeno sources automatically.</p>
         <button class="btn btn-primary" onclick="triggerSync()">🚀 Run First Sync</button>
     </div>
     {% endif %}

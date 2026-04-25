@@ -38,7 +38,7 @@ function hideLoading() {
 
 // ── Trigger Sync ──
 function triggerSync() {
-    showLoading('Running sync across all 11 sources…');
+    showLoading('Starting Auto-Sync Engine…');
     
     fetch('/api/trigger-sync/', {
         method: 'POST',
@@ -51,23 +51,45 @@ function triggerSync() {
     .then(data => {
         hideLoading();
         if (data.status === 'ok') {
+            document.getElementById('btn-trigger-sync').style.display = 'none';
+            document.getElementById('btn-stop-sync').style.display = 'inline-block';
             Swal.fire({
-                title: 'Sync Started!',
-                text: 'The scraper is now running in the background. New jobs will appear on your dashboard automatically.',
+                title: 'Auto-Sync Started!',
+                text: 'The scraper is now running continuously. New jobs will appear automatically.',
                 icon: 'success',
                 background: '#111827',
                 color: '#fff',
                 confirmButtonColor: '#6366f1'
             });
-            addLogEntry(`Sync started: Background engine active.`, 'success');
+            addLogEntry(`Auto-sync started: Engine running continuously.`, 'success');
         } else {
             showToast('⚠️ Sync already running', 'warning');
+            document.getElementById('btn-trigger-sync').style.display = 'none';
+            document.getElementById('btn-stop-sync').style.display = 'inline-block';
         }
     })
     .catch(err => {
         hideLoading();
-        showToast('❌ Sync failed: ' + err.message, 'error');
-        addLogEntry('Sync failed: ' + err.message, 'error');
+        showToast('❌ Auto-sync failed: ' + err.message, 'error');
+        addLogEntry('Auto-sync failed: ' + err.message, 'error');
+    });
+}
+
+// ── Stop Sync ──
+function stopSync() {
+    fetch('/api/stop-sync/', {
+        method: 'POST',
+        headers: {
+            'X-CSRFToken': getCookie('csrftoken'),
+            'Content-Type': 'application/json'
+        }
+    })
+    .then(res => res.json())
+    .then(data => {
+        document.getElementById('btn-stop-sync').style.display = 'none';
+        document.getElementById('btn-trigger-sync').style.display = 'inline-block';
+        showToast('🛑 Stop signal sent. Engine will halt shortly.', 'success');
+        addLogEntry('Stop signal sent. Waiting for engine to halt.', 'warn');
     });
 }
 
@@ -172,6 +194,26 @@ function applyFilters() {
     window.location.href = window.location.pathname + '?' + params.toString();
 }
 
+function filterDashboardJobs() {
+    const filter = document.getElementById('dashboard-source-filter').value;
+    const rows = document.querySelectorAll('.table-container table tbody tr');
+    
+    rows.forEach(row => {
+        // The source is inside a badge, let's just check the text content of the row
+        if (filter === 'all') {
+            row.style.display = '';
+        } else {
+            // Find the source badge text
+            const sourceBadge = row.querySelector('.badge-source');
+            if (sourceBadge && sourceBadge.textContent.includes(filter)) {
+                row.style.display = '';
+            } else {
+                row.style.display = 'none';
+            }
+        }
+    });
+}
+
 // ── Log Entry ──
 function addLogEntry(message, type = 'info') {
     const log = document.getElementById('sync-log');
@@ -215,12 +257,20 @@ setInterval(() => {
             
             if (data.syncing) {
                 statusEl.className = 'sync-status running';
-                labelEl.textContent = 'Syncing…';
-                if (triggerBtn) triggerBtn.disabled = true;
+                labelEl.textContent = 'Auto-Syncing…';
+                if (triggerBtn) {
+                    triggerBtn.style.display = 'none';
+                    const stopBtn = document.getElementById('btn-stop-sync');
+                    if (stopBtn) stopBtn.style.display = 'inline-block';
+                }
             } else {
                 statusEl.className = 'sync-status idle';
                 labelEl.textContent = 'Idle';
-                if (triggerBtn) triggerBtn.disabled = false;
+                if (triggerBtn) {
+                    triggerBtn.style.display = 'inline-block';
+                    const stopBtn = document.getElementById('btn-stop-sync');
+                    if (stopBtn) stopBtn.style.display = 'none';
+                }
             }
 
             // 2. Update Stats Cards (Only on Dashboard)
@@ -242,6 +292,24 @@ setInterval(() => {
             const syncTimeEl = document.getElementById('last-sync-time');
             if (syncTimeEl && data.last_sync) {
                 syncTimeEl.textContent = `Last sync: ${data.last_sync}`;
+            }
+
+            // Update Source Filter Dropdown counts
+            const filterSelect = document.getElementById('dashboard-source-filter');
+            if (filterSelect && data.source_counts) {
+                // Map source counts for quick lookup
+                const countMap = {};
+                data.source_counts.forEach(item => {
+                    countMap[item.source] = item.count;
+                });
+                
+                // Update the options text
+                Array.from(filterSelect.options).forEach(opt => {
+                    if (opt.value !== 'all') {
+                        const count = countMap[opt.value] || 0;
+                        opt.textContent = `${opt.value} (${count})`;
+                    }
+                });
             }
 
             // 4. Update Recent Jobs Table (Only on Dashboard)
@@ -279,6 +347,10 @@ setInterval(() => {
                 // Only update if content changed to avoid annoying flickering
                 if (tableBody.innerHTML !== rows) {
                     tableBody.innerHTML = rows;
+                    // Re-apply filter if active
+                    if (document.getElementById('dashboard-source-filter')) {
+                        filterDashboardJobs();
+                    }
                 }
             }
         })

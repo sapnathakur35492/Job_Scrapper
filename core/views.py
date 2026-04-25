@@ -16,6 +16,7 @@ from core.models import Job
 # ── Global sync state ──
 _sync_state = {
     'running': False,
+    'stop_requested': False,
     'last_sync': None,
     'last_scraped': 0,
     'last_saved': 0,
@@ -27,22 +28,25 @@ def dashboard(request):
     now = timezone.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    total_jobs = Job.objects.count()
-    published_jobs = Job.objects.filter(is_published=True).count()
-    reviewing_jobs = Job.objects.filter(is_reviewing=True).count()
-    archived_jobs = Job.objects.filter(is_archived=True).count()
-    visa_jobs = Job.objects.exclude(visa_type='').exclude(visa_type__isnull=True).count()
-    today_jobs = Job.objects.filter(created_at__gte=today_start).count()
+    cutoff = now - timedelta(hours=24)
+    
+    total_jobs = Job.objects.filter(posted_date__gte=cutoff).count()
+    published_jobs = Job.objects.filter(is_published=True, posted_date__gte=cutoff).count()
+    reviewing_jobs = Job.objects.filter(is_reviewing=True, posted_date__gte=cutoff).count()
+    archived_jobs = Job.objects.filter(is_archived=True, posted_date__gte=cutoff).count()
+    visa_jobs = Job.objects.exclude(visa_type='').exclude(visa_type__isnull=True).filter(posted_date__gte=cutoff).count()
+    today_jobs = Job.objects.filter(posted_date__gte=today_start).count()
 
-    # Source breakdown
+    # Source breakdown - strictly last 24h
     sources = (
-        Job.objects.values('source')
+        Job.objects.filter(posted_date__gte=cutoff)
+        .values('source')
         .annotate(count=Count('id'))
         .order_by('-count')
     )
 
-    # Recent jobs
-    recent_jobs = Job.objects.order_by('-created_at')[:15]
+    # Recent jobs - strictly last 24h
+    recent_jobs = Job.objects.filter(posted_date__gte=cutoff).order_by('-posted_date')[:25]
 
     context = {
         'total_jobs': total_jobs,
@@ -61,7 +65,8 @@ def dashboard(request):
 
 def job_list(request):
     """Searchable, filterable, paginated job listing."""
-    jobs = Job.objects.all().order_by('-created_at')
+    cutoff = timezone.now() - timedelta(hours=24)
+    jobs = Job.objects.filter(posted_date__gte=cutoff).order_by('-posted_date', '-created_at')
 
     # Search
     search_query = request.GET.get('q', '').strip()
@@ -131,7 +136,7 @@ def job_detail(request, job_id):
 @csrf_exempt
 @require_POST
 def api_trigger_sync(request):
-    """API endpoint to trigger a sync from the dashboard."""
+    """API endpoint to trigger an auto-sync from the dashboard."""
     global _sync_state
 
     if _sync_state['running']:
@@ -140,16 +145,32 @@ def api_trigger_sync(request):
     def run_sync():
         global _sync_state
         _sync_state['running'] = True
+        _sync_state['stop_requested'] = False
+        import time
         try:
             from core.scrapers.engine import ScraperEngine
-            engine = ScraperEngine()
-            engine.run_sync()
-            _sync_state['last_scraped'] = getattr(engine, '_last_scraped', 0)
-            _sync_state['last_saved'] = getattr(engine, '_last_saved', 0)
+            while not _sync_state['stop_requested']:
+                engine = ScraperEngine()
+                engine.run_sync(stop_check=lambda: _sync_state['stop_requested'])
+                
+                if _sync_state['stop_requested']:
+                    break
+                    
+                _sync_state['last_scraped'] = getattr(engine, '_last_scraped', 0)
+                _sync_state['last_saved'] = getattr(engine, '_last_saved', 0)
+                _sync_state['last_sync'] = timezone.now().strftime('%Y-%m-%d %H:%M:%S')
+                
+                # Small delay between continuous sync cycles
+                for _ in range(60): # 60 seconds
+                    if _sync_state['stop_requested']:
+                        break
+                    time.sleep(1)
+                    
         except Exception as e:
             print(f"Sync error: {e}")
         finally:
             _sync_state['running'] = False
+            _sync_state['stop_requested'] = False
             _sync_state['last_sync'] = timezone.now().strftime('%Y-%m-%d %H:%M:%S')
 
     thread = threading.Thread(target=run_sync, daemon=True)
@@ -157,18 +178,32 @@ def api_trigger_sync(request):
 
     return JsonResponse({
         'status': 'ok',
-        'message': 'Sync started in background',
+        'message': 'Auto-Sync started in background',
         'scraped': 0,
         'saved': 0,
     })
+
+
+@csrf_exempt
+@require_POST
+def api_stop_sync(request):
+    """API endpoint to gracefully stop the auto-sync."""
+    global _sync_state
+    
+    if not _sync_state['running']:
+        return JsonResponse({'status': 'ok', 'message': 'Sync is not running'})
+        
+    _sync_state['stop_requested'] = True
+    return JsonResponse({'status': 'ok', 'message': 'Stop signal sent'})
 
 
 def api_status(request):
     """Enriched API endpoint for sync status and real-time dashboard updates."""
     now = timezone.now()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = now - timedelta(hours=24)
     
-    recent_jobs_query = Job.objects.order_by('-created_at')[:15]
+    recent_jobs_query = Job.objects.filter(posted_date__gte=cutoff).order_by('-posted_date')[:15]
     recent_jobs = []
     for j in recent_jobs_query:
         recent_jobs.append({
@@ -184,16 +219,20 @@ def api_status(request):
             'url': f"/jobs/{j.id}/"
         })
 
+    # Source tracking counts
+    source_counts = list(Job.objects.filter(posted_date__gte=cutoff).values('source').annotate(count=Count('id')).order_by('-count'))
+
     return JsonResponse({
         'syncing': _sync_state['running'],
         'last_sync': _sync_state['last_sync'],
-        'total_jobs': Job.objects.count(),
-        'published_jobs': Job.objects.filter(is_published=True).count(),
-        'reviewing_jobs': Job.objects.filter(is_reviewing=True).count(),
-        'visa_jobs': Job.objects.exclude(visa_type='').exclude(visa_type__isnull=True).count(),
-        'today_jobs': Job.objects.filter(created_at__gte=today_start).count(),
-        'archived_jobs': Job.objects.filter(is_archived=True).count(),
+        'total_jobs': Job.objects.filter(posted_date__gte=cutoff).count(),
+        'published_jobs': Job.objects.filter(is_published=True, posted_date__gte=cutoff).count(),
+        'reviewing_jobs': Job.objects.filter(is_reviewing=True, posted_date__gte=cutoff).count(),
+        'visa_jobs': Job.objects.exclude(visa_type='').exclude(visa_type__isnull=True).filter(posted_date__gte=cutoff).count(),
+        'today_jobs': Job.objects.filter(posted_date__gte=today_start).count(),
+        'archived_jobs': Job.objects.filter(is_archived=True, posted_date__gte=cutoff).count(),
         'recent_jobs': recent_jobs,
+        'source_counts': source_counts,
     })
 
 
@@ -217,7 +256,36 @@ def export_csv(request):
         'Direct Company Apply URL'
     ])
 
-    jobs = Job.objects.all().order_by('-created_at')
+    cutoff = timezone.now() - timedelta(hours=24)
+    jobs = Job.objects.filter(posted_date__gte=cutoff).order_by('-posted_date', '-created_at')
+    
+    # Apply dashboard filters to ensure 1:1 parity with UI
+    search_query = request.GET.get('q', '').strip()
+    if search_query:
+        from django.db.models import Q
+        jobs = jobs.filter(
+            Q(title__icontains=search_query) |
+            Q(company__icontains=search_query) |
+            Q(skills__icontains=search_query) |
+            Q(description__icontains=search_query)
+        )
+
+    source_filter = request.GET.get('source', '')
+    if source_filter:
+        jobs = jobs.filter(source=source_filter)
+
+    visa_filter = request.GET.get('visa', '')
+    if visa_filter:
+        jobs = jobs.filter(visa_type__icontains=visa_filter)
+
+    status_filter = request.GET.get('status', '')
+    if status_filter == 'published':
+        jobs = jobs.filter(is_published=True)
+    elif status_filter == 'reviewing':
+        jobs = jobs.filter(is_reviewing=True)
+    elif status_filter == 'archived':
+        jobs = jobs.filter(is_archived=True)
+
     for job in jobs:
         posted_date = job.posted_date.strftime('%Y-%m-%d') if job.posted_date else ''
         writer.writerow([

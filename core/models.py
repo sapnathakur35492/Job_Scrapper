@@ -21,6 +21,7 @@ class Job(models.Model):
     is_published = models.BooleanField(default=True)
     is_reviewing = models.BooleanField(default=False)
     is_archived = models.BooleanField(default=False)
+    has_unresolved_link = models.BooleanField(default=False)
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

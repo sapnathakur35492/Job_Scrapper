@@ -7,6 +7,9 @@ import time
 import random
 from bs4 import BeautifulSoup
 import json
+import logging
+
+log = logging.getLogger('sociax_sync')
 
 scraper = cloudscraper.create_scraper(
     browser={
@@ -124,19 +127,29 @@ def get_favicon_url(company_name, apply_url=''):
 
 def is_us_based(location):
     if not location:
-        return False
+        return True
     
-    # Block list for international keywords
-    blocked = ['australia', 'uk', 'united kingdom', 'india', 'canada', 'germany', 'france', 'europe', 'asia', 'americas']
     loc_lower = location.lower()
     
-    for b in blocked:
-        if b in loc_lower:
-            # Special case: allow if it explicitly says "Remote (US)" or similar
+    # Priority check: If it explicitly mentions USA/US, it is US-based even if other countries mentioned
+    if re.search(r'\b(usa?|united states)\b', loc_lower):
+        return True
+
+    blocked_patterns = {
+        'australia': r'\baustralia\b', 'uk': r'\buk\b', 'united kingdom': r'\bunited kingdom\b',
+        'india': r'\bindia\b', 'canada': r'\bcanada\b', 'germany': r'\bgermany\b',
+        'france': r'\bfrance\b', 'europe': r'\beurope\b', 'asia': r'\basia\b',
+        'brazil': r'\bbrazil\b', 'mexico': r'\bmexico\b', 'china': r'\bchina\b',
+        'japan': r'\bjapan\b', 'spain': r'\bspain\b', 'italy': r'\bitaly\b'
+    }
+    
+    for b, pattern in blocked_patterns.items():
+        if re.search(pattern, loc_lower):
+            # Special case: allow if it explicitly says "Remote (US)" or similar (redundant now but safe)
             if 'remote' in loc_lower and ('us' in loc_lower or 'usa' in loc_lower):
                 continue
             return False
-
+ 
     us_keywords = [
         'usa', 'united states', 'us', 'remote', 'san francisco', 'new york', 'austin', 
         'seattle', 'chicago', 'boston', 'wa', 'ca', 'ny', 'tx', 'fl'
@@ -148,17 +161,122 @@ def is_us_based(location):
         return True
     if re.search(state_codes, location.upper()):
         return True
-    return False
-
+    return True
+ 
 def is_direct_link(url):
     blocked_domains = ['linkedin.com', 'glassdoor.com', 'indeed.com', 'ziprecruiter.com', 'monster.com']
     for domain in blocked_domains:
         if domain in url.lower():
             return False
     return True
+ 
+def is_deep_link(url):
+    """Checks if a URL is likely a deep link to a specific job posting rather than a homepage."""
+    if not url: return False
+    url_lower = url.lower().rstrip('/')
+    
+    # Reject known aggregator/social domains that are not direct ATS
+    # Users should NEVER land on these aggregator pages from our dashboard
+    aggregators = [
+        'linkedin.com', 'glassdoor.com', 'indeed.com', 'ziprecruiter.com',
+        'jobright.ai', 'simplify.jobs', 'migratemate.co', 'remoteok.com'
+    ]
+    if any(d in url_lower for d in aggregators):
+        return False
+
+    parsed = urlparse(url_lower)
+    path = parsed.path
+    netloc = parsed.netloc
+
+    # Automatically trust known ATS domains if they have at least *some* path
+    ats_domains = [
+        'greenhouse.io', 'lever.co', 'workday.com', 'myworkdayjobs.com',
+        'ashbyhq.com', 'icims.com', 'taleo.net', 'bamboohr.com', 'smartrecruiters.com',
+        'remoteok.com'
+    ]
+    if any(ats in netloc for ats in ats_domains) and len(path) > 1:
+        return True
+    
+    # 0. Trust known careers/jobs subdomains automatically
+    subdomain_trust = ['careers.', 'jobs.', 'apply.', 'career.', 'recruiting.']
+    if any(s in netloc for s in subdomain_trust) and len(path) > 1:
+        return True
+        
+    # 1. Homepage check: if path is empty or just '/', it's a homepage
+    if not path or path == '/':
+        return False
+        
+    # 2. Exclude common aggregator/careers homepages or company profiles
+    shallow_paths = [
+        '/jobs', '/careers', '/all-jobs', '/search-jobs', '/company', 
+        '/school', '/about', '/openings', '/positions', '/work-with-us',
+        '/careers/jobs', '/jobs/search', '/en-us/jobs', '/en-us/careers'
+    ]
+    path_clean = path.rstrip('/')
+    if path_clean in shallow_paths:
+        # If it's a known careers subdomain, we trust it even if shallow
+        if any(s in netloc for s in subdomain_trust):
+            return True
+        return False
+
+    # 3. Check for job markers in path (most reliable for deep links)
+    job_markers = [
+        '/job/', '/jobs/', '/posting/', '/requisition/', '/detail/', 
+        '/apply/', '/careers/', '/vacancy/', '/p/', '/j/', '/o/', '/position/',
+        '/l/', '/job-details/', '/opportunity/'
+    ]
+    has_marker = any(m in path for m in job_markers)
+    
+    # 4. Check for query parameters often found in job IDs
+    has_query_id = any(k in parsed.query for k in ['jobId', 'job_id', 'gh_jid', 'requisition', 'postingId', 'id', 'pId', 'req', 'j'])
+
+    # 5. Length and pattern heuristic (relaxed)
+    has_slug = len(path) > 10 and (re.search(r'\d', path) or path.count('/') >= 2 or '-' in path)
+    
+    if has_marker or has_query_id or has_slug:
+        # Final safety: exclude obvious search result pages
+        if any(kw in path_clean for kw in ['search-results', 'job-search', '/all-']):
+            return False
+        return True
+        
+    return False
 
 def generate_job_hash(title, company, location):
-    data = f"{title}|{company}|{location}".lower().strip()
+    """
+    Generate a stable, unique hash for a job posting.
+    Aggressive normalization to ensure 100% cross-source deduplication.
+    """
+    # 1. Normalize Title: Remove junk, abbreviations, and filler
+    t = title.lower()
+    t = re.sub(r'\(.*?\)|\[.*?\]', '', t) 
+    t = re.sub(r'\b(remote|full-time|contract|hybrid|internship|intern|part-time|co-op)\b', '', t)
+    t = re.sub(r'\b\d+\+?\s*(years?|yrs?|exp)\b', '', t)
+    
+    # Standardize common abbreviations
+    t = re.sub(r'\bswe\b', 'software engineer', t)
+    t = re.sub(r'\bdev\b', 'developer', t)
+    t = re.sub(r'\beng\b', 'engineer', t)
+    t = re.sub(r'\bmgr\b', 'manager', t)
+    t = re.sub(r'\bsr\.?\b', 'senior', t)
+    t = re.sub(r'\bjr\.?\b', 'junior', t)
+    
+    t = re.sub(r'[^a-zA-Z0-9]', ' ', t)
+    t = ' '.join(t.split())
+    
+    # 2. Normalize Company: Remove legal suffixes and "The "
+    c = company.lower()
+    if c.startswith('the '): c = c[4:]
+    c = re.sub(r'\b(inc|llc|corp|ltd|co|limited|corporation|incorporated|group|pvt|private|sa|ag|solutions|systems|technologies|tech)\.?\b', '', c)
+    c = re.sub(r'[^a-zA-Z0-9]', ' ', c)
+    c = ' '.join(c.split())
+    
+    # 3. Normalize Location: City level normalization
+    l = (location or 'USA').lower().replace('usa', '').replace('united states', '').replace(', us', '')
+    l = l.split(',')[0].strip()
+    l = re.sub(r'[^a-zA-Z0-9]', ' ', l)
+    l = ' '.join(l.split())
+    
+    data = f"{t}|{c}|{l}"
     return hashlib.md5(data.encode()).hexdigest()
 
 def extract_job_metadata(title, desc):
@@ -261,9 +379,9 @@ def fetch_full_description(url):
                 # Some sites wrap multiple schemas in a list
                 if isinstance(data, list):
                     for item in data:
-                        if item.get('@type') == 'JobPosting' and item.get('description'):
+                        if isinstance(item, dict) and item.get('@type') == 'JobPosting' and item.get('description'):
                             return clean_text(item['description'])
-                elif data.get('@type') == 'JobPosting' and data.get('description'):
+                elif isinstance(data, dict) and data.get('@type') == 'JobPosting' and data.get('description'):
                     return clean_text(data['description'])
             except:
                 continue
@@ -291,3 +409,138 @@ def fetch_full_description(url):
         return ""
     except Exception as e:
         return ""
+
+# ─────────────────────────────────────────────────────────────────
+#  Aggregator link resolver — extracts real company apply URL
+# ─────────────────────────────────────────────────────────────────
+
+def clean_redirect_url(url):
+    """Extract final URL if wrapped in a tracking/redirect parameter."""
+    if not url: return url
+    try:
+        from urllib.parse import urlparse, parse_qs
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        for key in ['url', 'redirect', 'target', 'link', 'href', 'ru']:
+            if key in query and query[key][0].startswith('http'):
+                return query[key][0]
+    except Exception:
+        pass
+    return url
+
+AGGREGATOR_DOMAINS = ['jobright.ai', 'migratemate.co', 'simplify.jobs', 'remoteok.com']
+
+def resolve_apply_link(url):
+    """
+    If `url` points to a known aggregator (Jobright, MigrateMate, Simplify), fetch the
+    job detail page and extract the real company/ATS apply link.
+    """
+    if not url:
+        return url
+
+    try:
+        parsed = urlparse(url)
+        netloc = parsed.netloc.lower()
+        if netloc.startswith('www.'):
+            netloc = netloc[4:]
+    except Exception:
+        return url
+
+    # Only attempt resolution for known aggregators
+    is_aggregator = any(agg in netloc for agg in AGGREGATOR_DOMAINS)
+    if not is_aggregator:
+        return url if is_deep_link(url) else None
+
+    try:
+        # Use cloudscraper to bypass protections
+        time.sleep(random.uniform(0.5, 1.5))
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+        resp = scraper.get(url, timeout=15, allow_redirects=True, headers=headers)
+        
+        # If we redirected to a DIFFERENT domain that is NOT an aggregator, trust it!
+        final_url = resp.url
+        final_netloc = urlparse(final_url).netloc.lower().lstrip('www.')
+        if not any(agg in final_netloc for agg in AGGREGATOR_DOMAINS):
+            if is_deep_link(final_url):
+                return final_url
+
+        if resp.status_code != 200:
+            return url if not is_aggregator else None
+
+        soup = BeautifulSoup(resp.text, 'html.parser')
+        
+        # Check for broken page markers
+        page_text = soup.get_text().lower()
+        broken_markers = ["wrong turn", "page not found", "404", "this page doesn't exist", "link expired", "job no longer available"]
+        if any(marker in page_text for marker in broken_markers):
+            return None 
+
+        # Strategy 3: Look for "Apply" buttons or links
+        apply_selectors = [
+            'a[href*="apply"]', 'a.apply', 'button.apply',
+            'a[href*="lever.co"]', 'a[href*="greenhouse.io"]', 'a[href*="workday"]'
+        ]
+        
+        ats_hints = [
+            'greenhouse.io', 'lever.co', 'workday.com', 'myworkdayjobs.com',
+            'ashbyhq.com', 'icims.com', 'taleo.net', 'bamboohr.com',
+            'smartrecruiters.com', 'jobs.', 'careers.', 'apply.',
+        ]
+
+        for selector in apply_selectors:
+            for tag in soup.select(selector):
+                href = tag.get('href')
+                if not href or not href.startswith('http'): continue
+                href = clean_redirect_url(href)
+                link_domain = urlparse(href).netloc.lower().lstrip('www.')
+                if not any(agg in link_domain for agg in AGGREGATOR_DOMAINS):
+                    if any(hint in link_domain for hint in ats_hints):
+                        return href
+
+        # Strategy 4: JSON-LD JobPosting
+        for script in soup.find_all('script', type='application/ld+json'):
+            try:
+                data = json.loads(script.string)
+                if isinstance(data, list):
+                    for d in data:
+                        if isinstance(d, dict) and d.get('@type') == 'JobPosting':
+                            apply_url = d.get('url') or d.get('applyUrl', '')
+                            if apply_url and apply_url.startswith('http'):
+                                apply_url = clean_redirect_url(apply_url)
+                                link_domain = urlparse(apply_url).netloc.lower().lstrip('www.')
+                                if not any(agg in link_domain for agg in AGGREGATOR_DOMAINS):
+                                    return apply_url
+                elif isinstance(data, dict) and data.get('@type') == 'JobPosting':
+                    apply_url = data.get('url') or data.get('applyUrl', '')
+                    if apply_url and apply_url.startswith('http'):
+                        apply_url = clean_redirect_url(apply_url)
+                        link_domain = urlparse(apply_url).netloc.lower().lstrip('www.')
+                        if not any(agg in link_domain for agg in AGGREGATOR_DOMAINS):
+                            return apply_url
+            except: continue
+
+        # Strategy 6: Aggressive Next.js __NEXT_DATA__ search for Jobright/Simplify
+        next_data = soup.find('script', id='__NEXT_DATA__')
+        if next_data and next_data.string:
+            try:
+                # Find all URLs in the JSON blob
+                raw_urls = re.findall(r'https?://[^\s"\'<>\\]+', next_data.string)
+                for found_url in raw_urls:
+                    found_url = clean_redirect_url(found_url)
+                    link_domain = urlparse(found_url).netloc.lower().lstrip('www.')
+                    if not any(agg in link_domain for agg in AGGREGATOR_DOMAINS):
+                        if any(hint in link_domain for hint in ats_hints):
+                            return found_url
+            except: pass
+
+    except Exception as e:
+        log.error(f"Error in resolve_apply_link: {str(e)}")
+        pass  # Graceful fallback — never crash the sync pipeline
+    
+    # Coverage Fallback: If we couldn't resolve a new link, but the original URL is ALREADY a valid deep link, keep it!
+    # This prevents dropping jobs from sources that might be blocking our scraper but provided valid links.
+    if is_deep_link(url):
+        return url
+        
+    log.warning(f"  ❌ Failed to resolve aggregator link: {url}")
+    return None

@@ -10,6 +10,12 @@ import time
 import random
 import cloudscraper
 import hashlib
+from core.utils import (
+    clean_text, is_visa_sponsored, is_entry_level,
+    is_us_based, is_direct_link, generate_job_hash,
+    clean_location, get_favicon_url, fetch_full_description,
+    extract_job_metadata, resolve_apply_link, AGGREGATOR_DOMAINS
+)
 from datetime import datetime, timezone as tz
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -45,7 +51,6 @@ scraper.headers.update({
     'DNT': '1',
 })
 
-
 # ═══════════════════════════════════════════════════════════
 #  1. SIMPLIFY JOBS — GitHub JSON (listings.json)
 # ═══════════════════════════════════════════════════════════
@@ -60,6 +65,8 @@ class SimplifyScraper:
     REPOS = [
         ("SimplifyJobs", "Summer2026-Internships", "dev"),
         ("SimplifyJobs", "New-Grad-Positions", "dev"),
+        ("SimplifyJobs", "Summer2025-Internships", "main"),
+        ("SimplifyJobs", "Off-Campus-Positions", "main"),
     ]
 
     def fetch(self, query=None):
@@ -123,7 +130,6 @@ class SimplifyScraper:
         log.info(f"    ✅ Simplify total active: {len(jobs)}")
         return jobs
 
-
 # ═══════════════════════════════════════════════════════════
 #  2. JOBRIGHT.AI — GitHub Markdown Tables (README.md)
 # ═══════════════════════════════════════════════════════════
@@ -133,11 +139,8 @@ class JobrightScraper:
     Each repo has a README.md with markdown tables of jobs.
     Format: | Company | Job Title | Location | Apply Link | Date |
     """
-    # All 36 repos from jobright-ai (Internships + New Grad)
     REPOS = [
-        # Major Master List
         "Daily-H1B-Jobs-In-Tech",
-        # Internships
         "2026-Software-Engineer-Internship",
         "2026-Data-Analysis-Internship",
         "2026-Engineer-Internship",
@@ -157,7 +160,6 @@ class JobrightScraper:
         "2026-Public-Sector-Internship",
         "2026-Finance-Internship",
         "2026-Mechanical-Engineering-Internship",
-        # New Grad
         "2026-Data-Analysis-New-Grad",
         "2026-Engineering-New-Grad",
         "2026-Business-Analyst-New-Grad",
@@ -173,7 +175,18 @@ class JobrightScraper:
         "2026-Management-New-Grad",
         "2026-Finance-New-Grad",
         "2026-Others-New-Grad",
-        "2026-Others-Internship"
+        "2026-Others-Internship",
+        # 2025 Repos for extra volume
+        "2025-Software-Engineer-Internship",
+        "2025-Data-Analysis-Internship",
+        "2025-Engineer-Internship",
+        "2025-Product-Management-Internship",
+        "2025-Design-Internship",
+        "2025-Business-Analyst-Internship",
+        "2025-Marketing-Internship",
+        "2025-Data-Analysis-New-Grad",
+        "2025-Engineering-New-Grad",
+        "2025-Business-Analyst-New-Grad"
     ]
 
     def fetch(self, query=None):
@@ -182,9 +195,8 @@ class JobrightScraper:
         
         def fetch_repo(repo):
             try:
-                # Try 'main' then 'master' branch
                 for branch in ['main', 'master']:
-                    url = f"https://raw.githubusercontent.com/jobright-ai/{repo}/refs/heads/{branch}/README.md"
+                    url = f"https://raw.githubusercontent.com/jobright-ai/{repo}/{branch}/README.md"
                     resp = scraper.get(url, timeout=15)
                     if resp.status_code == 200:
                         parsed = self._parse_markdown_table(resp.text, repo)
@@ -194,9 +206,7 @@ class JobrightScraper:
                 log.error(f"    ❌ Jobright {repo} error: {e}")
                 return []
 
-        # Focus on repos matching Anil's interests (New Grad + Engineering)
         priority_repos = [r for r in self.REPOS if 'Internship' not in r]
-        # Include internships as well but prioritize New Grad
         other_repos = [r for r in self.REPOS if 'Internship' in r]
         
         with ThreadPoolExecutor(max_workers=10) as executor:
@@ -213,75 +223,70 @@ class JobrightScraper:
         """Parse markdown table rows into job dicts."""
         jobs = []
         lines = md_text.split('\n')
+        headers = []
 
         for line in lines:
-            # Match table rows: | col1 | col2 | col3 | ...
             if not line.strip().startswith('|'):
-                continue
-            # Skip header/separator rows
-            if '---' in line or 'Company' in line and 'Title' in line:
                 continue
 
             cells = [c.strip() for c in line.split('|')[1:-1]]
             if len(cells) < 4:
                 continue
 
-            # Typical format: | Date | Company | Title | Location | Link |
-            # But format varies. Try to extract intelligently.
-            company = ''
-            title = ''
-            location = ''
-            apply_link = ''
-            date_str = ''
+            if not headers and any('company' in c.lower() or 'title' in c.lower() or 'role' in c.lower() for c in cells):
+                headers = [c.lower() for c in cells]
+                continue
+                
+            if '---' in line:
+                continue
 
-            # Extract links from markdown [text](url)
-            link_pattern = r'\[([^\]]*)\]\(([^)]*)\)'
+            if not headers:
+                continue
 
+            job_data = {}
             for i, cell in enumerate(cells):
+                if i >= len(headers):
+                    break
+                header = headers[i]
+
+                link_pattern = r'\[([^\]]*)\]\(([^)]*)\)'
                 links = re.findall(link_pattern, cell)
                 clean = re.sub(link_pattern, r'\1', cell).strip()
-                clean = re.sub(r'<[^>]+>', '', clean).strip()  # Remove HTML tags
-                clean = re.sub(r'\*\*(.*?)\*\*', r'\1', clean) # Remove markdown bold
+                clean = re.sub(r'<[^>]+>', '', clean).strip()
+                clean = re.sub(r'\*\*(.*?)\*\*', r'\1', clean)
                 clean = clean.replace('↳', '').replace('**', '').replace('[', '').replace(']', '').strip()
 
-                if not clean and not links:
-                    continue
-
-                # Date detection (Apr 19, 2026 or similar)
-                if re.match(r'^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}', clean):
-                    date_str = clean
-                    continue
-
-                # If cell has a link and no company yet → company
-                if links and not company:
-                    company = links[0][0]
-                    if not apply_link and links[0][1].startswith('http'):
-                        apply_link = links[0][1]
-                    continue
-
-                # Title detection (contains role keywords or has apply link)
-                if not title:
+                if 'company' in header:
+                    job_data['company'] = clean
+                    # If company has a link and title doesn't yet, keep it as fallback
+                    if links and not job_data.get('apply_link'):
+                         job_data['apply_link'] = links[0][1]
+                elif 'title' in header or 'role' in header:
+                    job_data['title'] = clean
                     if links:
-                        title = links[0][0]
-                        apply_link = links[0][1] if links[0][1].startswith('http') else apply_link
+                        # TITLE LINK IS THE REAL APPLY LINK
+                        job_data['apply_link'] = links[0][1]
+                elif 'location' in header:
+                    job_data['location'] = clean
+                elif 'date' in header or 'posted' in header:
+                    job_data['date_str'] = clean
+
+                # Strategy for generic "Apply" or "Link" columns
+                if ('apply' in header or 'link' in header) and not job_data.get('apply_link'):
+                    if links:
+                        job_data['apply_link'] = links[0][1]
                     else:
-                        title = clean
-                    continue
+                        raw_urls = re.findall(r'https?://[^\s)\]]+', cell)
+                        if raw_urls:
+                            job_data['apply_link'] = raw_urls[0]
 
-                # Location 
-                if not location and clean:
-                    location = clean
-                    continue
-
-                # Remaining links might be apply links
-                if links and not apply_link:
-                    for text, url in links:
-                        if url.startswith('http'):
-                            apply_link = url
-                            break
+            company = job_data.get('company', '')
+            title = job_data.get('title', '')
+            location = job_data.get('location', '')
+            apply_link = job_data.get('apply_link', '')
+            date_str = job_data.get('date_str', '')
 
             if title and company:
-                # Stable MD5 ID
                 raw_id = f"jr-{company}-{title}-{location or 'usa'}".lower()
                 stable_id = hashlib.md5(raw_id.encode()).hexdigest()[:12]
 
@@ -305,188 +310,116 @@ class JobrightScraper:
     def _parse_date(self, date_str):
         if not date_str:
             return None
+        date_str = date_str.lower().strip()
+        now = datetime.now(tz=tz.utc)
+        
+        # Handle relative dates
+        if 'today' in date_str or 'just now' in date_str or 'hours ago' in date_str:
+            return now
+        if 'yesterday' in date_str or '1 day ago' in date_str:
+            return now - timedelta(days=1)
+        
+        days_ago_match = re.search(r'(\d+)\s+days?\s+ago', date_str)
+        if days_ago_match:
+            days = int(days_ago_match.group(1))
+            return now - timedelta(days=days)
+
+        # Standard format like "Apr 24"
         try:
-            # Try "Apr 19" format (assume current year)
-            from datetime import datetime
-            dt = datetime.strptime(f"{date_str}, 2026", "%b %d, %Y")
-            return dt.replace(tzinfo=tz.utc)
+            current_year = now.year
+            import dateutil.parser
+            dt = dateutil.parser.parse(date_str)
+            if dt.year == 1900: # Year missing
+                dt = dt.replace(year=current_year)
+            
+            # If date is in the future, it likely belongs to last year
+            if dt > now and (dt - now).days > 1:
+                dt = dt.replace(year=current_year - 1)
+                
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz.utc)
+                
+            # If it's the exact same calendar day as today, treat it as just posted
+            if dt.date() == now.date():
+                return now
+            # If it's exactly yesterday, treat it as 12 hours ago to stay fresh
+            elif dt.date() == (now - timedelta(days=1)).date():
+                return now - timedelta(hours=12)
+                
+            return dt
         except Exception:
             return None
 
-
 # ═══════════════════════════════════════════════════════════
-#  3. MIGRATEMATE — Web Scrape HTML 
+#  3. REMOTEOK — JSON API
 # ═══════════════════════════════════════════════════════════
-class MigrateMateScraper:
+# ═══════════════════════════════════════════════════════════
+#  3. REMOTEOK — JSON API
+# ═══════════════════════════════════════════════════════════
+class RemoteOkScraper:
     """
-    Scrapes migratemate.co visa sponsorship jobs.
-    Pages: /visa-sponsorship-jobs/h1b, /opt, /tn, etc.
+    Scrapes remoteok.com API.
     """
-    CATEGORIES = [
-        ('h1b', 'H-1B'),
-        ('opt', 'OPT/CPT'),
-        ('tn', 'TN'),
-        ('green-card', 'Green Card'),
-        ('software-engineer', 'Software Engineer'),
-        ('mechanical-engineer', 'Mechanical Engineer'),
-        ('product-manager', 'Product Manager'),
-        ('marketing-manager', 'Marketing Manager'),
-        ('civil-engineer', 'Civil Engineer'),
-        ('data-analyst', 'Data Analyst'),
-        ('business-analyst', 'Business Analyst'),
-        ('finance-analyst', 'Finance Analyst'),
-    ]
-
+    
     def fetch(self, query=None):
         jobs = []
-        # ULTRA-STEALTH: Only scrape ONE category per sync run to be 100% invisible.
-        # This prevents MigrateMate's firewall from seeing "bursty" behavior.
-        import random
-        slug, cat_name = random.choice(self.CATEGORIES)
+        url = "https://remoteok.com/api"
         
-        # Select ONE persistent identity for this sync cycle
-        ua = random.choice(USER_AGENTS)
-        establishment_scraper = create_stealth_scraper()
-        establishment_scraper.headers.update({'User-Agent': ua})
-        
+        log.info(f"    📥 Fetching RemoteOK API...")
         try:
-            log.info(f"    🏢 Stealth Warmup for {cat_name}...")
-            # Step 1: Human-like landing (REDUCED TIMEOUT)
-            establishment_scraper.get("https://migratemate.co/", timeout=10)
-            time.sleep(3) 
-        except:
-            pass
-
-        try:
-            url = f"https://migratemate.co/visa-sponsorship-jobs/{slug}"
-            log.info(f"    📥 Single-Drip Fetch: {cat_name}")
-            
-            resp = establishment_scraper.get(url, timeout=10, headers={
-                'Referer': 'https://migratemate.co/',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-                'Accept-Language': 'en-US,en;q=0.5',
-                'Sec-Fetch-Dest': 'document',
-                'Sec-Fetch-Mode': 'navigate',
-                'Sec-Fetch-Site': 'same-origin',
-                'Upgrade-Insecure-Requests': '1',
-            })
-            
-            if resp.status_code != 200:
-                log.warning(f"    ⚠️ MigrateMate {slug} block ({resp.status_code}). Next sync will retry a different category.")
-                return []
-
-            parsed = self._parse_html(resp.text, cat_name)
-            jobs.extend(parsed)
-            log.info(f"    ← Stealth success ({cat_name}): {len(parsed)} jobs")
-
+            ua = random.choice(USER_AGENTS)
+            resp = scraper.get(url, timeout=20, headers={'User-Agent': ua})
+            if resp.status_code == 200:
+                data = resp.json()
+                if len(data) > 1:
+                    job_data = data[1:]
+                    log.info(f"    ← RemoteOK: {len(job_data)} total listings")
+                    
+                    for item in job_data:
+                        title = item.get('position', '').strip()
+                        company = item.get('company', '').strip()
+                        if not title or not company:
+                            continue
+                            
+                        date_str = item.get('date', '')
+                        posted_date = None
+                        try:
+                            if date_str:
+                                import dateutil.parser
+                                dt = dateutil.parser.parse(date_str)
+                                if dt.tzinfo is None:
+                                    dt = dt.replace(tzinfo=tz.utc)
+                                posted_date = dt
+                        except:
+                            pass
+                            
+                        apply_url = item.get('apply_url') or item.get('url') or ''
+                        location_raw = item.get('location', '')
+                        
+                        salary_min = item.get('salary_min')
+                        salary_max = item.get('salary_max')
+                        salary = ""
+                        if salary_min and salary_max:
+                            salary = f"${salary_min:,} - ${salary_max:,} /year"
+                        
+                        jobs.append({
+                            'source': 'RemoteOK',
+                            'source_job_id': f"ro-{item.get('id', '')}",
+                            'title': title,
+                            'company': company,
+                            'location': location_raw if location_raw else 'Remote',
+                            'description': item.get('description', '')[:500] + '... Source: RemoteOK',
+                            'external_apply_link': apply_url,
+                            'employment_type': 'Full-time',
+                            'salary_range': salary,
+                            'company_logo': item.get('company_logo', ''),
+                            'posted_date': posted_date,
+                            'visa_type': 'Visa' if 'visa' in title.lower() or 'sponsorship' in title.lower() else '',
+                        })
+            else:
+                log.warning(f"    ⚠️ RemoteOK returned {resp.status_code}")
+                
         except Exception as e:
-            log.error(f"    ❌ MigrateMate stealth error: {e}")
+            log.error(f"    ❌ RemoteOK error: {e}")
 
         return jobs
-
-    def _parse_html(self, html, visa_type):
-        """Parse MigrateMate job listing HTML based on updated structure."""
-        jobs = []
-        soup = BeautifulSoup(html, 'html.parser')
-
-        # Updated selector: Job cards are rounded-xl containers
-        cards = soup.select('div.rounded-xl')
-        if not cards:
-            # Fallback to older selector if structure varies
-            cards = soup.select('a[href*="/jobs/"], .job-card')
-
-        for card in cards:
-            try:
-                # The site uses a flex structure: logo then a text div
-                # text_container = card.find('div', class_=re.compile(r'flex.*flex-col'))
-                # Based on browser agent: card -> flex -> div(logo), div(text)
-                
-                # Heuristic: find the div with most text that isn't the whole card
-                text_divs = card.find_all('div', recursive=False)
-                if len(text_divs) >= 2:
-                    content_div = text_divs[1]
-                else:
-                    content_div = card
-
-                # According to browser agent report: 
-                # Company: :nth-child(1), Title: :nth-child(2), Location: :nth-child(3)
-                inner_divs = content_div.find_all('div', recursive=False)
-                
-                # Check for date (e.g. "2h ago", "1d ago")
-                # Usually sits at the bottom or top of the content_div
-                date_val = None
-                card_text = card.get_text(separator=' ', strip=True)
-                posted_date = self._parse_time_ago(card_text)
-
-                if len(inner_divs) >= 2:
-                    company = inner_divs[0].get_text(strip=True)
-                    title = inner_divs[1].get_text(strip=True)
-                    location = inner_divs[2].get_text(strip=True) if len(inner_divs) > 2 else 'USA'
-                else:
-                    # Fallback to basic text search
-                    full_text = card.get_text(separator='|', strip=True)
-                    parts = full_text.split('|')
-                    if len(parts) >= 2:
-                        company = parts[0]
-                        title = parts[1]
-                        location = parts[2] if len(parts) > 2 else 'USA'
-                    else:
-                        continue
-
-                # Get the link - typically the card itself is wrapped in an 'a' or contains one
-                link_tag = card.find('a') if card.name != 'a' else card
-                if link_tag:
-                    href = link_tag.get('href', '')
-                    apply_link = href if href.startswith('http') else f"https://migratemate.co{href}"
-                else:
-                    continue
-
-                if not title or len(title) < 3:
-                    continue
-
-                # Stable ID using MD5 (Python's hash() is unstable across processes)
-                raw_id = f"mm-{company}-{title}".lower()
-                stable_id = hashlib.md5(raw_id.encode()).hexdigest()[:12]
-
-                jobs.append({
-                    'source': 'MigrateMate',
-                    'source_job_id': f"mm-{stable_id}",
-                    'title': title,
-                    'company': company or 'Unknown',
-                    'location': location or 'USA',
-                    'description': f"{title} at {company}. Category: {visa_type}. Source: MigrateMate.co",
-                    'external_apply_link': apply_link,
-                    'employment_type': 'Full-time',
-                    'salary_range': '',
-                    'company_logo': '',
-                    'posted_date': posted_date,
-                    'visa_type': visa_type if visa_type in ['H-1B', 'OPT/CPT', 'TN', 'Green Card'] else 'Visa',
-                })
-            except Exception as e:
-                continue
-
-        return jobs
-
-    def _parse_time_ago(self, text):
-        """Parse strings like '2h ago', '1d ago', '3w ago' into datetime."""
-        from datetime import datetime, timedelta
-        now = datetime.now(tz=tz.utc)
-        m = re.search(r'(\d+)([hdwmy])\s*ago', text, re.IGNORECASE)
-        if not m:
-            return None
-        
-        val = int(m.group(1))
-        unit = m.group(2).lower()
-        
-        if unit == 'h':
-            return now - timedelta(hours=val)
-        elif unit == 'd':
-            return now - timedelta(days=val)
-        elif unit == 'w':
-            return now - timedelta(weeks=val)
-        elif unit == 'm':
-            return now - timedelta(days=val * 30)
-        elif unit == 'y':
-            return now - timedelta(days=val * 365)
-        
-        return None
